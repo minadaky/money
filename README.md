@@ -19,13 +19,26 @@ This repository contains `sanitize-ofx.py`, a utility script that prepares QIF a
 
 ## Usage
 ```bash
-python sanitize-ofx.py --input path/to/statement.qif
+python sanitize-ofx.py path/to/statement.qif
 ```
 
+The input file can be passed either as a positional argument (shown above) or with `-i/--input`. When no output path is provided, the sanitized file is written next to the input as `<original name>.sanitized<extension>`.
+
 Common options:
-- `-o, --output`: Specify the destination file. Default is `<original name>.sanitized<extension>` next to the input.
+- `-o, --output`: Specify the destination file.
 - `--in-place`: Overwrite the original file (mutually exclusive with `--output`).
 - `-v, --verbose`: Enable debug logging for troubleshooting.
+
+### Drag-and-drop (macOS)
+Build a small `.app` bundle that accepts dropped QIF/OFX files in Finder:
+
+```bash
+make app
+```
+
+This produces `build/Sanitize OFX.app`. Move it wherever you like (Applications, Desktop, Dock) and drop QIF or OFX files onto it — each file is sanitized in place next to the original as `<name>.sanitized.<ext>`. Requires `python3` on your `PATH`.
+
+The first launch may need right-click → *Open* to bypass Gatekeeper, since the app is unsigned. Run `make clean` to remove build artifacts.
 
 The script writes sanitized data using Windows-style CRLF endings, matching Money's expectations.
 

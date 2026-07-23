@@ -175,6 +175,25 @@ class TestSanitizeOfxValue:
         assert _sanitize_ofx_value("DTPOSTED", "2023-12-25") == "20231225"
         assert _sanitize_ofx_value("DTSTART", "20231201") == "20231201"
 
+    def test_date_strips_bracketed_timezone(self):
+        # Regression: a bracketed timezone suffix like "[0:GMT]" must not have its
+        # digits (the "0") concatenated onto the timestamp. Previously this produced
+        # the invalid 15-digit value "20240115120000" + "0" that Money rejects.
+        assert _sanitize_ofx_value("DTPOSTED", "20240115120000[0:GMT]") == "20240115120000"
+        assert _sanitize_ofx_value("DTEND", "20240131120000[-5:EST]") == "20240131120000"
+
+    def test_date_strips_fractional_seconds(self):
+        # Regression: fractional seconds and timezone must both be dropped rather
+        # than merged into the digit run.
+        assert _sanitize_ofx_value("DTPOSTED", "20240115120000.000[-5:EST]") == "20240115120000"
+
+    def test_date_caps_at_fourteen_digits(self):
+        # Even without a suffix, an over-long digit run is capped to YYYYMMDDHHMMSS.
+        assert _sanitize_ofx_value("DTASOF", "202401151200009999") == "20240115120000"
+
+    def test_date_bare_yyyymmdd_preserved(self):
+        assert _sanitize_ofx_value("DTPOSTED", "20240115") == "20240115"
+
     def test_name_truncation(self):
         long_name = "A" * 50
         result = _sanitize_ofx_value("NAME", long_name)
@@ -618,6 +637,130 @@ class TestOfxFinancialInstitution:
         assert "<ORG>123456789" in result
         assert "<FID>123456789" in result
         assert "<INTU.BID>123456789" in result
+
+
+class TestOfxDateTimezoneRegression:
+    """End-to-end regression tests for bracketed-timezone dates (synthetic data).
+
+    Mirrors real-world bank/credit-card exports whose OFX dates carry a
+    "[offset:TZ]" suffix (e.g. "[0:GMT]"). The sanitizer must emit clean
+    8- or 14-digit dates, never a longer run that Money Sunset rejects.
+    """
+
+    def test_transaction_dates_have_no_timezone_digits(self):
+        ofx = """<OFX>
+<SIGNONMSGSRSV1>
+<SONRS>
+<STATUS><CODE>0</CODE></STATUS>
+<DTSERVER>20240721120000[0:GMT]</DTSERVER>
+</SONRS>
+</SIGNONMSGSRSV1>
+<BANKMSGSRSV1><STMTTRNRS><TRNUID>1</TRNUID><STMTRS>
+<BANKACCTFROM><BANKID>555000111</BANKID><ACCTID>0001</ACCTID></BANKACCTFROM>
+<BANKTRANLIST>
+<DTSTART>20240606120000[0:GMT]</DTSTART>
+<DTEND>20240721120000[0:GMT]</DTEND>
+<STMTTRN>
+<TRNTYPE>DEBIT</TRNTYPE>
+<DTPOSTED>20240720120000[0:GMT]</DTPOSTED>
+<TRNAMT>-42.00</TRNAMT>
+<FITID>SYNTH0001</FITID>
+<NAME>Synthetic Merchant</NAME>
+</STMTTRN>
+</BANKTRANLIST>
+</STMTRS></STMTTRNRS></BANKMSGSRSV1>
+</OFX>"""
+        result = sanitize_ofx(ofx)
+        lines = result.splitlines()
+        assert "<DTPOSTED>20240720120000" in lines
+        assert "<DTSTART>20240606120000" in lines
+        assert "<DTEND>20240721120000" in lines
+        # The invalid 15-digit form must never appear.
+        assert "202407201200000" not in result
+
+    def test_fractional_seconds_and_offset_stripped(self):
+        ofx = """<OFX>
+<SIGNONMSGSRSV1>
+<SONRS>
+<STATUS><CODE>0</CODE></STATUS>
+<DTSERVER>20240721120000</DTSERVER>
+</SONRS>
+</SIGNONMSGSRSV1>
+<BANKMSGSRSV1><STMTTRNRS><TRNUID>1</TRNUID><STMTRS>
+<BANKACCTFROM><BANKID>555000111</BANKID><ACCTID>0001</ACCTID></BANKACCTFROM>
+<BANKTRANLIST>
+<DTSTART>20240601120000.000[-5:EST]</DTSTART>
+<DTEND>20240701120000.000[-5:EST]</DTEND>
+<STMTTRN>
+<TRNTYPE>CREDIT</TRNTYPE>
+<DTPOSTED>20240615120000.123[-5:EST]</DTPOSTED>
+<TRNAMT>100.00</TRNAMT>
+<FITID>SYNTH0002</FITID>
+<NAME>Synthetic Refund</NAME>
+</STMTTRN>
+</BANKTRANLIST>
+</STMTRS></STMTTRNRS></BANKMSGSRSV1>
+</OFX>"""
+        result = sanitize_ofx(ofx)
+        assert "<DTPOSTED>20240615120000" in result.splitlines()
+        assert ".123" not in result
+        assert "[-5:EST]" not in result
+
+
+class TestOfxIntuBidRegression:
+    """Regression tests for INTU.BID handling on credit-card statements (synthetic data).
+
+    Credit-card statements use CCACCTFROM (no BANKID). Previously the
+    financial-institution routine unconditionally overwrote INTU.BID with a
+    BANKID lookup that returned the "000000000" default, corrupting a valid
+    identifier. An existing INTU.BID must be preserved, and a missing one must
+    fall back to the credit-card ACCTID rather than the zero default.
+    """
+
+    def _credit_card_ofx(self, intu_bid_block: str) -> str:
+        return f"""<OFX>
+<SIGNONMSGSRSV1>
+<SONRS>
+<STATUS><CODE>0</CODE></STATUS>
+<DTSERVER>20240721120000</DTSERVER>
+<FI><ORG>SynthBank</ORG><FID>54321</FID></FI>{intu_bid_block}
+</SONRS>
+</SIGNONMSGSRSV1>
+<CREDITCARDMSGSRSV1>
+<CCSTMTTRNRS>
+<TRNUID>1</TRNUID>
+<CCSTMTRS>
+<CCACCTFROM>
+<ACCTID>4000123412341234</ACCTID>
+</CCACCTFROM>
+<BANKTRANLIST>
+<DTSTART>20240601</DTSTART>
+<DTEND>20240701</DTEND>
+<STMTTRN>
+<TRNTYPE>DEBIT</TRNTYPE>
+<DTPOSTED>20240615</DTPOSTED>
+<TRNAMT>-25.00</TRNAMT>
+<FITID>SYNTH0003</FITID>
+<NAME>Synthetic Store</NAME>
+</STMTTRN>
+</BANKTRANLIST>
+</CCSTMTRS>
+</CCSTMTTRNRS>
+</CREDITCARDMSGSRSV1>
+</OFX>"""
+
+    def test_existing_intu_bid_preserved(self):
+        ofx = self._credit_card_ofx("\n<INTU.BID>54321</INTU.BID>")
+        result = sanitize_ofx(ofx)
+        assert "<INTU.BID>54321" in result
+        # Regression: must not be clobbered with the zero default.
+        assert "<INTU.BID>000000000" not in result
+
+    def test_missing_intu_bid_falls_back_to_ccacctid(self):
+        ofx = self._credit_card_ofx("")
+        result = sanitize_ofx(ofx)
+        assert "<INTU.BID>4000123412341234" in result
+        assert "<INTU.BID>000000000" not in result
 
 
 class TestOfxTrnuid:

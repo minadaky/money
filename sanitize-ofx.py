@@ -253,7 +253,11 @@ def _ensure_fi_info(root: ET.Element) -> None:
     if sonrs is None:
         return
 
-    bank_id = root.findtext(".//BANKACCTFROM/BANKID", default="000000000").strip() or "000000000"
+    bank_id = (
+        root.findtext(".//BANKACCTFROM/BANKID")
+        or root.findtext(".//CCACCTFROM/ACCTID")
+        or "000000000"
+    ).strip() or "000000000"
     org = bank_id
 
     fi = sonrs.find("FI")
@@ -268,7 +272,9 @@ def _ensure_fi_info(root: ET.Element) -> None:
     intu_bid = sonrs.find("INTU.BID")
     if intu_bid is None:
         intu_bid = ET.SubElement(sonrs, "INTU.BID")
-    intu_bid.text = bank_id
+        intu_bid.text = bank_id
+    elif not (intu_bid.text and intu_bid.text.strip()):
+        intu_bid.text = bank_id
 
 
 def _sanitize_ofx_value(tag: str, value: str) -> str:
@@ -280,10 +286,18 @@ def _sanitize_ofx_value(tag: str, value: str) -> str:
     if upper_tag == "TRNAMT":
         return _sanitize_amount(raw)
     if upper_tag in {"DTPOSTED", "DTSTART", "DTEND", "DTASOF"}:
-        digits = re.sub(r"[^0-9]", "", raw)
+        # OFX dates may look like "20260606120000[0:GMT]" or "20260606120000.000[-5:EST]".
+        # Strip any trailing bracketed timezone / fractional-seconds suffix so that
+        # digits from the offset (e.g. the "0" in "[0:GMT]") don't get concatenated
+        # onto the timestamp, which would produce an invalid 15+ digit date that
+        # Money Sunset refuses to import.
+        core = re.split(r"[.\[]", raw, maxsplit=1)[0]
+        digits = re.sub(r"[^0-9]", "", core)
         if len(digits) < 8:
             _LOG.warning("Date-like tag %s has unexpected value '%s'", upper_tag, raw)
-        return digits or raw
+            return digits or raw
+        # Money accepts YYYYMMDD or YYYYMMDDHHMMSS; cap to 14 digits to be safe.
+        return digits[:14]
 
     sanitized = _ascii(raw)
     limit = _OFX_TAG_LIMITS.get(upper_tag)
@@ -385,11 +399,27 @@ def _configure_logging(verbose: bool) -> None:
 
 def _parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-i", "--input", type=Path, required=True, help="Path to source QIF or OFX file")
+    parser.add_argument(
+        "input_positional",
+        type=Path,
+        nargs="?",
+        metavar="INPUT",
+        help="Path to source QIF or OFX file (also accepted via -i/--input, "
+        "so drag-and-drop onto the script works)",
+    )
+    parser.add_argument("-i", "--input", type=Path, help="Path to source QIF or OFX file")
     parser.add_argument("-o", "--output", type=Path, help="Destination file path")
     parser.add_argument("--in-place", action="store_true", help="Overwrite the source file in place")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging")
     args = parser.parse_args(argv)
+
+    if args.input and args.input_positional and args.input != args.input_positional:
+        parser.error("Specify the input file either as a positional argument or with -i, not both")
+    if args.input is None:
+        args.input = args.input_positional
+    if args.input is None:
+        parser.error("An input file is required (pass it as an argument or with -i/--input)")
+    del args.input_positional
 
     if args.in_place and args.output is not None:
         parser.error("--in-place and --output are mutually exclusive")
